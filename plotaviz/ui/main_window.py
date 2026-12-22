@@ -612,7 +612,9 @@ class MainWindow(QMainWindow):
             self.type_panel.set_profile(
                 analysis.profile, analysis.type_overrides, inferred=analysis.inferred_types
             )
-            self.filter_panel.set_profile(analysis.profile)
+            # Bounded by the unfiltered data: a restored session's own profile covers only the rows
+            # its filters kept, which would make those filters look like "everything selected".
+            self.filter_panel.set_profile(analysis.unfiltered_profile() or analysis.profile)
             self.customize_panel.set_facet_columns(
                 [*analysis.profile.categorical, *analysis.profile.boolean]
             )

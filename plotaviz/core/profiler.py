@@ -365,11 +365,12 @@ def unit_number_mark(series: pd.Series, *, threshold: float = 0.95) -> str | Non
     comma = all(_COMMA_DECIMAL.fullmatch(d) for d in digits)
     if point and comma:
         # Only whole numbers and values like "1,250" or "1.250", which fit both conventions.
+        # "$1,250" is 1250 wherever it is written, but "$50.000" is fifty thousand pesos in
+        # Bogotá, and euro amounts and percentages with a comma go either way.
         unit = units.pop()
-        grouped = any("," in d for d in digits)
-        if (unit == "€" and any("." in d or "," in d for d in digits)) or (unit == "%" and grouped):
-            return None
-        return "."
+        dots, commas = any("." in d for d in digits), any("," in d for d in digits)
+        unclear = commas if unit == "%" else dots or (commas and unit == "€")
+        return None if unclear else "."
     if point:
         return "."
     return "," if comma else None

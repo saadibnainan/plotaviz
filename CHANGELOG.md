@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Column names keep letters outside a–z: `Größe` becomes `größe`, not `gr_e`, and `名前` is no
   longer `column`. Sessions saved earlier keep the names they were saved with. Sessions saved by
-  this version do not open in 0.3.0.
+  this version do not open in 0.3.0, which asks to be updated.
 
 ### Fixed
 
@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Excel headers that are numbers (2023, 2024) were not converted to text names.
 - Generated scripts failed or differed for wrapped or nested JSON, for colliding column names, and
   for a joined file with a detected encoding or decimal comma.
+- Reopening a session with filters and then changing one of them dropped the others.
 - A saved filter the panel has no control for was dropped as soon as another filter changed.
 
 ## [0.3.0] - 2026-11-07

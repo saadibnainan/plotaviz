@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import open_and_wait, wait_idle
 
 from plotaviz.core import codegen, loader
 from plotaviz.core.analysis import Analysis
@@ -173,6 +174,7 @@ def test_sessions_from_before_keep_their_column_names(make, tmp_path) -> None:
     """A 0.3.0 session has no ``keep_unicode``; its chart and filters use the old names."""
     analysis = Analysis.from_file(make("scripts.csv"))
     payload = analysis.to_session().to_dict()
+    payload["version"] = 1
     payload["pipeline"] = [
         {"kind": "normalize_columns", "enabled": True},
         {"kind": "coerce_types", "types": {"gr_e": "numeric"}},
@@ -198,6 +200,10 @@ def test_sessions_from_before_keep_their_column_names(make, tmp_path) -> None:
         (["-$5.00", "$-6.25"], "."),
         (["$1,250", "$12,000"], "."),
         (["₹12,34,567", "₹5"], "."),
+        (["$1.50", "$2.25"], "."),
+        (["$50.000", "$1.250.000"], ","),
+        (["$50.000", "$75.000"], None),  # fifty thousand pesos, or fifty dollars?
+        (["₫50.000", "₫5"], None),
         (["12%", "7.5 %"], "."),
         (["1.250,50 €", "3 €"], ","),
         (["€5", "€70"], "."),
@@ -297,6 +303,42 @@ def test_filters_without_a_widget_are_not_dropped(names_panel: FilterPanel) -> N
     assert odd in names_panel.filters()
     names_panel.clear()
     assert names_panel.filters() == []
+
+
+def test_reopened_session_keeps_every_filter(qtbot, window, tmp_path) -> None:
+    """The panel was built from the filtered data, so a restored filter looked like "everything
+    selected" and vanished as soon as another filter changed."""
+    data = tmp_path / "d.csv"
+    pd.DataFrame(
+        {
+            "region": ["north", "south", "east"] * 200,
+            "name": [f"Person {i}" for i in range(600)],
+            "v": np.arange(600) * 1.5,
+            "w": np.arange(600) * 2.5,
+        }
+    ).to_csv(data, index=False)
+    analysis = Analysis.from_file(data)
+    saved_filters = [
+        ColumnFilter("v", "between", [150.0, 600.0]),
+        ColumnFilter("region", "in", ["north"]),
+        ColumnFilter("name", "contains", "person 1"),
+    ]
+    analysis.set_filters(saved_filters)
+    open_and_wait(qtbot, window, analysis.to_session().save(tmp_path / "s.pviz"))
+
+    panel = window.filter_panel
+    expected = [step.to_dict() for step in saved_filters]
+    assert [step.to_dict() for step in panel.filters()] == expected
+    assert panel._categorical["region"].count() == 3
+    assert panel._search["name"].text() == "person 1"
+
+    low, _ = panel._numeric["w"]
+    with qtbot.waitSignal(panel.filters_changed, timeout=3000):
+        low.setValue(400.0)
+    wait_idle(qtbot, window)
+    kept = [step.to_dict() for step in window.analysis.pipeline.filters]
+    assert len(kept) == 4
+    assert all(step in kept for step in expected)
 
 
 # ---------------------------------------------------------------------------- joins
