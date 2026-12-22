@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.loader import CSV_SUFFIXES, EXCEL_SUFFIXES
+from ..core.loader import CSV_SUFFIXES, EXCEL_SUFFIXES, detect_bom
 
 #: Value stored for "let PlotaViz detect it".
 AUTO = None
@@ -45,6 +45,7 @@ _ENCODINGS = (
     ("UTF-8 with BOM", "utf-8-sig"),
     ("Latin-1 (ISO-8859-1)", "latin-1"),
     ("Windows-1252", "cp1252"),
+    ("UTF-16", "utf-16"),
 )
 _DECIMALS = (
     ("Detect automatically", AUTO),
@@ -169,7 +170,7 @@ def _combo(items: tuple[tuple[str, Any], ...], parent: QWidget) -> QComboBox:
 def _raw_preview(path: Path) -> str:
     """The first lines of a text file, decoded leniently — enough to see its format."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
+        with open(path, encoding=detect_bom(path) or "utf-8", errors="replace") as handle:
             return "".join(handle.readline() for _ in range(PREVIEW_LINES))
     except OSError as exc:
         return f"(could not read the file: {exc})"

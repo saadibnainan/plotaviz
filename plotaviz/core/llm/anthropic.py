@@ -76,5 +76,7 @@ class AnthropicProvider(Provider):
             raise LLMError("The Anthropic request failed.", hint=redact(str(exc))) from exc
 
         return "".join(
-            block.text for block in message.content if getattr(block, "type", "") == "text"
+            getattr(block, "text", "")
+            for block in message.content
+            if getattr(block, "type", "") == "text"
         )

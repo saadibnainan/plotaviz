@@ -6,7 +6,6 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
-    labels: ["dependencies"]
     groups:
       dev-tooling:
         patterns: ["ruff", "mypy", "pytest*", "pre-commit", "*-stubs", "types-*"]
@@ -23,4 +22,3 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    labels: ["dependencies", "ci"]

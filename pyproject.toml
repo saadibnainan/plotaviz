@@ -31,6 +31,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Visualization",
 ]
 
@@ -98,7 +99,7 @@ ignore = [
 "tests/*" = ["E501"]
 
 [tool.mypy]
-# Deliberately unset: CI runs mypy under both 3.11 and 3.12. Pinning this to 3.11 makes mypy
+# Deliberately unset: CI runs mypy under several versions. Pinning this to 3.11 makes mypy
 # evaluate numpy's bundled stub conditionals (sys.version_info >= (3, 12)) against the *running*
 # interpreter while checking syntax against the pinned target, so under a 3.12 host it enters a
 # 3.12-only `type` statement branch and then rejects it for not being 3.12. Leaving it unset lets

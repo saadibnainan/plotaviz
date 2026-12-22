@@ -17,7 +17,7 @@ from typing import Any
 
 from .. import __version__
 from .errors import ExportError
-from .loader import read_code_for
+from .loader import read_lines_for
 from .plotter import (
     MAX_CATEGORIES,
     MAX_FACETS,
@@ -115,7 +115,7 @@ def generate(
         "",
         "def load():",
         '    """Read the source dataset."""',
-        f"    return {read_code_for(source_path, read_options)}",
+        *_load_lines(source_path, read_options),
         "",
         "",
         "def preprocess(df):",
@@ -222,7 +222,7 @@ def generate_dashboard(
         "",
         "def load():",
         '    """Read the source dataset."""',
-        f"    return {read_code_for(Path(source_path), read_options)}",
+        *_load_lines(Path(source_path), read_options),
         "",
         "",
         "def preprocess(df):",
@@ -276,6 +276,14 @@ def generate_dashboard(
             "            fig.show()",
         ]
     return "\n".join(lines) + "\n"
+
+
+def _load_lines(source_path: Path, read_options: dict[str, Any] | None) -> list[str]:
+    """The indented body of the script's ``load()``."""
+    lines = read_lines_for(source_path, read_options)
+    if len(lines) == 1:
+        return [f"    return {lines[0].removeprefix('df = ')}"]
+    return [*(f"    {line}" for line in lines), "    return df"]
 
 
 def _chart_function(spec: ChartSpec, flavour: str) -> list[str]:

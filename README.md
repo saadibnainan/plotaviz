@@ -287,23 +287,25 @@ account the CLI is signed in with, without sending anything.
 
 ## Features
 
-- **Loading** — CSV, TSV, Excel, JSON, NDJSON, Parquet. Delimiter, encoding, and European
-  decimal-comma detection, with manual import options (delimiter, encoding, decimal/thousands
+- **Loading** — CSV, TSV, Excel, JSON, NDJSON, Parquet. Delimiter, encoding (UTF-8, UTF-16,
+  Windows-1252), and European decimal-comma detection, with manual import options (delimiter, encoding, decimal/thousands
   marks, header line, Excel sheet). Files over a configurable threshold read through polars and
   profile on a sample.
-- **Cleaning** — an ordered, replayable step list: name normalization, type coercion,
+- **Cleaning** — an ordered, replayable step list: name normalization, type coercion (including
+  amounts such as `$1,250.50` and `12%`),
   missing-value strategies, IQR/z-score outlier flagging (non-destructive by default),
   deduplication. Every step reports what it changed; settings and individual steps are editable
   in the Cleaning tab, and every change can be undone.
 - **Type override** — inferred roles shown and editable before analysis proceeds.
-- **Filters** — range widgets, multi-selects, date ranges, and a raw pandas-query bar. Filters are
+- **Filters** — range widgets, multi-selects, date ranges, text search, and a raw pandas-query
+  bar. Filters are
   pipeline steps, so they serialize into sessions and generated code for free.
 - **Charts** — 15 types, interactive via Plotly in a WebEngine view, with a matplotlib canvas
   fallback when WebEngine is unavailable.
 - **Panels** — split a chart into one small chart per category (Customize → Panels by), when a
   colour split has too many series to tell apart.
-- **Join** — File → Join another dataset adds columns from a second file matched on key columns,
-  with a match-rate preview; undoable, saved in sessions, replayed by generated code.
+- **Join** — File → Join another dataset adds columns from a second file matched on key columns
+  (their names may differ), with a match-rate preview; undoable, saved in sessions, replayed by generated code.
 - **Report** — File → Export report writes one offline HTML page or a PDF: summary, cleaning,
   every column, missing values, correlations, recommended charts with their reasoning, and the
   dashboard. Headless: `plotaviz --input data.csv --report report.html`.

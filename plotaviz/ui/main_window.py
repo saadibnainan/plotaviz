@@ -1397,14 +1397,17 @@ class MainWindow(QMainWindow):
             self.analysis.join_base(),
             start_dir=self.analysis.load_result.path.parent,
             parent=self,
-            normalize=self.analysis._renames_columns(),
+            normalize=self.analysis.rename_step().enabled,
+            keep_unicode=self.analysis.rename_step().keep_unicode,
         )
         if dialog.exec() != JoinDialog.DialogCode.Accepted:
             return
         values, analysis = dialog.result_values(), self.analysis
         self._replay(
             "Joining…",
-            lambda: analysis.join_dataset(values["path"], values["on"], how=values["how"]),
+            lambda: analysis.join_dataset(
+                values["path"], values["on"], how=values["how"], right_on=values.get("right_on")
+            ),
             sync_panels=True,
         )
 

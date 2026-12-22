@@ -66,6 +66,19 @@ _NUMBER_TEXT_PATTERN = re.compile(
     r"^\s*[+-]?(?:\d+(?:[.,]\d+)?|\d{1,3}(?:[.,\s']\d{3})+(?:[.,]\d+)?)\s*$"
 )
 
+#: Currency signs recognised in amounts such as ``$1,250.50`` and ``1.250,50 €``.
+CURRENCY_SYMBOLS = "$€£¥₹৳₩₽₺₫₪฿₴₦₱₲₵"
+
+#: An amount with an optional unit on either side; the digits are checked separately.
+_UNIT_NUMBER_PATTERN = re.compile(
+    rf"\s*[+-]?\s*(?P<before>[{CURRENCY_SYMBOLS}])?\s*[+-]?(?P<digits>\d[\d.,]*)"
+    rf"\s*(?P<after>[{CURRENCY_SYMBOLS}%])?\s*"
+)
+
+#: ``1,250.50`` (also the Indian ``12,34,567``) and ``1.250,50``.
+_POINT_DECIMAL = re.compile(r"(?:\d{1,3}(?:,\d{2,3})*,\d{3}|\d+)(?:\.\d+)?")
+_COMMA_DECIMAL = re.compile(r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?")
+
 #: The minimum structure a real date string has: two separate digit groups ("2024-01-05",
 #: "05/02/2024", "March 3 2024"), a month name next to a number, or a compact ``YYYYMMDD``.
 #: dateutil is far more lenient — it reads "t13" as day 13 and "M2" as two seconds — so short
@@ -317,6 +330,56 @@ def looks_like_number_text(series: pd.Series, *, threshold: float = 0.8) -> bool
     return float(matches.mean()) >= threshold
 
 
+def unit_number_mark(series: pd.Series, *, threshold: float = 0.95) -> str | None:
+    """The decimal mark of a text column of amounts with one unit, or ``None`` if it is not one.
+
+    ``$1,250.50`` and ``12%`` give ``"."``; ``1.250,50 €`` gives ``","``. A column is refused —
+    left as text, which is visible — when reading it could be wrong: when it mixes units (adding
+    dollars to euros is meaningless), or when nothing in it settles whether ``€1,250`` is 1250 or
+    1.25. Numbers with no unit at all are the loader's business, not this function's.
+    """
+    values = series.dropna()
+    if values.empty or pd.api.types.infer_dtype(values) != "string":
+        return None
+    head = values.head(50)
+    if sum(bool(_UNIT_NUMBER_PATTERN.fullmatch(v)) for v in head) < 0.8 * len(head):
+        return None  # cheap exit for ordinary text
+
+    distinct = values.unique()
+    units: set[str] = set()
+    digits: list[str] = []
+    with_unit = 0
+    for value in distinct:
+        match = _UNIT_NUMBER_PATTERN.fullmatch(value)
+        if match is None or (match["before"] and match["after"]):
+            continue
+        unit = match["before"] or match["after"]
+        if unit:
+            units.add(unit)
+            with_unit += 1
+        digits.append(match["digits"])
+    if len(digits) < threshold * len(distinct) or len(units) != 1 or with_unit * 2 < len(digits):
+        return None
+
+    point = all(_POINT_DECIMAL.fullmatch(d) for d in digits)
+    comma = all(_COMMA_DECIMAL.fullmatch(d) for d in digits)
+    if point and comma:
+        # Only whole numbers and values like "1,250" or "1.250", which fit both conventions.
+        unit = units.pop()
+        grouped = any("," in d for d in digits)
+        if (unit == "€" and any("." in d or "," in d for d in digits)) or (unit == "%" and grouped):
+            return None
+        return "."
+    if point:
+        return "."
+    return "," if comma else None
+
+
+def is_decimal_column(series: pd.Series) -> bool:
+    """Whether an object column holds exact ``Decimal`` numbers (common in Parquet files)."""
+    return series.dtype == object and pd.api.types.infer_dtype(series, skipna=True) == "decimal"
+
+
 def looks_like_boolean(series: pd.Series) -> bool:
     """Whether a two-valued column represents a boolean rather than a small category."""
     if pd.api.types.is_bool_dtype(series):
@@ -476,8 +539,14 @@ def profile(
             prof.stats = _numeric_stats(series)
         elif role == DATETIME:
             prof.stats = _datetime_stats(series)
+        if sampled and prof.stats:
+            _use_full_range(prof.stats, df[name])
         if role in (CATEGORICAL, BOOLEAN) or (role == TEXT and n_unique <= 50):
-            counts = series.dropna().value_counts().head(TOP_VALUES_MAX)
+            # Counted on every row, not the sample: the filter list has to offer rare values too,
+            # or picking some of the listed ones silently drops the rest.
+            counts = df[name].dropna().value_counts()
+            prof.n_unique = len(counts)
+            counts = counts.head(TOP_VALUES_MAX)
             prof.top_values = [(_json_safe(idx), int(cnt)) for idx, cnt in counts.items()]
 
         columns[str(name)] = prof
@@ -493,6 +562,20 @@ def profile(
         sampled=sampled,
         total_rows=total_rows or len(df),
     )
+
+
+def _use_full_range(stats: dict[str, Any], series: pd.Series) -> None:
+    """Replace a sample's ``min``/``max`` with the whole column's.
+
+    The filter panel treats them as the exact bounds of the data: with a sample's bounds, moving
+    one end of a range filter also cut off every row beyond the sample's other end.
+    """
+    if pd.api.types.is_datetime64_any_dtype(series):
+        stats["min"], stats["max"] = series.min().isoformat(), series.max().isoformat()
+    elif pd.api.types.is_numeric_dtype(series):
+        low, high = as_float(series.min()), as_float(series.max())
+        if low is not None and high is not None:
+            stats["min"], stats["max"] = low, high
 
 
 def _numeric_stats(series: pd.Series) -> dict[str, float]:

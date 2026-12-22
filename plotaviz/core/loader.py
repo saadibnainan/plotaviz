@@ -10,6 +10,7 @@ rows" rather than quietly lying.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import json
@@ -35,8 +36,13 @@ DEFAULT_LARGE_FILE_MB: float = 500.0
 #: How many rows to keep when a file is too large to hold comfortably in memory.
 DEFAULT_SAMPLE_ROWS: int = 200_000
 
-#: Encodings tried in order when the default UTF-8 read fails.
-_ENCODING_FALLBACKS = ("utf-8-sig", "latin-1", "cp1252")
+#: Encodings tried in order when the default UTF-8 read fails. cp1252 comes before latin-1:
+#: latin-1 accepts every byte, so nothing after it is ever tried, and it turns the curly quotes
+#: and euro signs of a Windows export into invisible control characters.
+_ENCODING_FALLBACKS = ("utf-8-sig", "cp1252", "latin-1")
+
+#: Encodings that only pandas can read, recognised by their byte-order mark.
+_WIDE_ENCODINGS = {"utf-16", "utf-32"}
 
 #: A decimal written with a comma, optionally with dot thousands grouping: ``1,5``, ``1.234,56``.
 _COMMA_DECIMAL = re.compile(r"^\s*[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+),\d+\s*$")
@@ -69,8 +75,9 @@ class LoadResult:
         size_bytes: Source file size.
         notes: Human-readable remarks worth surfacing (fallback encoding used, sheet chosen).
         read_options: Reader keyword arguments that differ from the defaults (``sep``,
-            ``encoding``, ``decimal``, ``thousands``). The code generator replays them so the
-            exported script reads the file exactly as PlotaViz did.
+            ``encoding``, ``decimal``, ``thousands``; for JSON the ``layout`` and ``record_key``;
+            ``text_columns`` for nested cells kept as JSON text). The code generator replays them
+            so the exported script reads the file exactly as PlotaViz did.
     """
 
     df: pd.DataFrame
@@ -108,6 +115,25 @@ def file_hash(path: str | Path, *, chunk_size: int = 1 << 20) -> str:
     return digest.hexdigest()
 
 
+def detect_bom(path: Path) -> str | None:
+    """The encoding announced by the file's byte-order mark, or ``None`` without one.
+
+    Excel's "Unicode Text" export is UTF-16. Every byte of it is also valid latin-1, so without
+    this check it loads "successfully" as garbage.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4)
+    except OSError:
+        return None
+    # UTF-32 first: its little-endian mark starts with the UTF-16 one.
+    if head.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return "utf-32"
+    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    return "utf-8-sig" if head.startswith(codecs.BOM_UTF8) else None
+
+
 def sniff_delimiter(path: Path, encoding: str = "utf-8") -> str:
     """Guess a delimited file's separator from its first few KB.
 
@@ -118,7 +144,7 @@ def sniff_delimiter(path: Path, encoding: str = "utf-8") -> str:
     try:
         with open(path, encoding=encoding, errors="replace") as handle:
             sample = handle.read(8192)
-    except OSError:
+    except (OSError, LookupError, UnicodeError):
         return default
     if not sample.strip():
         return default
@@ -209,6 +235,9 @@ def load(
             "lets PlotaViz sample it."
         )
 
+    if suffix in JSON_SUFFIXES | PARQUET_SUFFIXES:
+        _nested_cells_to_text(result)
+
     if result.df.empty:
         raise LoadError(
             f"{path.name} parsed to zero rows.",
@@ -243,34 +272,20 @@ def _load_csv(
     decimal-comma heuristic.
     """
     options = dict(options or {})
-    delimiter = str(options.get("sep") or sniff_delimiter(path))
-    encodings = (
-        (str(options["encoding"]),)
-        if options.get("encoding")
-        else (
-            "utf-8",
-            *_ENCODING_FALLBACKS,
-        )
+    bom = None if options.get("encoding") else detect_bom(path)
+    delimiter = str(
+        options.get("sep") or sniff_delimiter(path, str(options.get("encoding") or bom or "utf-8"))
     )
+    encodings: tuple[str, ...] = ("utf-8", *_ENCODING_FALLBACKS)
+    if options.get("encoding"):
+        encodings = (str(options["encoding"]),)
+    elif bom in _WIDE_ENCODINGS:
+        encodings = (bom,)
+        if use_polars:  # polars reads UTF-8 only; sample through pandas instead
+            use_polars, limit_rows = False, sample_rows
     extra: dict[str, Any] = {
         key: options[key] for key in ("decimal", "thousands", "header") if key in options
     }
-    # A large file opened with explicit options goes through pandas; sample it at random by
-    # skipping lines, so the rows kept are spread over the whole file, not its first N. The
-    # whole file is still tokenized — unavoidable for a uniform sample without polars — but
-    # skipped lines are never materialized. (Measured: the per-line callback costs the same as
-    # a chunked read, ~0.35 s per million lines.)
-    row_kwargs: dict[str, Any] = {}
-    sampled_total: int | None = None
-    if limit_rows is not None:
-        header = extra.get("header", 0)
-        data_start = (header if isinstance(header, int) else -1) + 1
-        data_lines = _count_lines(path) - data_start
-        if data_lines > limit_rows:
-            keep = set((_sample_positions(data_lines, limit_rows) + data_start).tolist())
-            row_kwargs["skiprows"] = lambda i: i >= data_start and i not in keep
-            sampled_total = data_lines
-
     if use_polars:
         try:
             import polars as pl
@@ -296,12 +311,27 @@ def _load_csv(
                 df=lazy.collect().to_pandas(), path=path, engine="polars", total_rows=total
             )
         except ImportError:
-            pass  # polars missing; fall through to pandas
-        except Exception as exc:
-            raise LoadError(
-                f"Could not read {path.name} with the fast reader.",
-                hint=f"Underlying error: {exc}",
-            ) from exc
+            limit_rows = sample_rows  # polars missing; pandas samples instead
+        except Exception:
+            # Most often a large file that is not UTF-8. pandas can try the other encodings, and
+            # reports a genuinely malformed file itself.
+            limit_rows = sample_rows
+
+    # A large file that polars did not read goes through pandas; sample it at random by
+    # skipping lines, so the rows kept are spread over the whole file, not its first N. The
+    # whole file is still tokenized — unavoidable for a uniform sample without polars — but
+    # skipped lines are never materialized. (Measured: the per-line callback costs the same as
+    # a chunked read, ~0.35 s per million lines.)
+    row_kwargs: dict[str, Any] = {}
+    sampled_total: int | None = None
+    if limit_rows is not None:
+        header = extra.get("header", 0)
+        data_start = (header if isinstance(header, int) else -1) + 1
+        data_lines = _count_lines(path) - data_start
+        if data_lines > limit_rows:
+            keep = set((_sample_positions(data_lines, limit_rows) + data_start).tolist())
+            row_kwargs["skiprows"] = lambda i: i >= data_start and i not in keep
+            sampled_total = data_lines
 
     notes: list[str] = []
     last_error: Exception | None = None
@@ -413,12 +443,13 @@ def _sample_note(kept: int, total: int) -> str:
 
 
 def _count_lines(path: Path, *, chunk_size: int = 1 << 20) -> int:
-    """Count newline-terminated lines without decoding the file."""
-    count = 0
+    """Count lines without decoding the file, including a last one with no newline."""
+    count, last = 0, b"\n"
     with open(path, "rb") as handle:
         while chunk := handle.read(chunk_size):
             count += chunk.count(b"\n")
-    return count
+            last = chunk.rstrip(b"\0")[-1:] or last  # UTF-16 pads the final newline with a zero
+    return count + (last != b"\n")
 
 
 def _decimal_comma_options(df: pd.DataFrame, delimiter: str) -> dict[str, str]:
@@ -546,13 +577,16 @@ def _load_json(path: Path, *, use_polars: bool = False, sample_rows: int = 0) ->
             lazy = pl.scan_ndjson(path)
             total = int(lazy.select(pl.len()).collect().item())
             if total > sample_rows:
+                df = _polars_sample(lazy, total, sample_rows).to_pandas()
+                flatten = any(_holds(df[column], dict) for column in df.columns)
                 return LoadResult(
-                    df=_polars_sample(lazy, total, sample_rows).to_pandas(),
+                    df=pd.json_normalize(df.to_dict("records")) if flatten else df,
                     path=path,
                     engine="polars",
                     total_rows=total,
                     sampled=True,
                     notes=[_sample_note(sample_rows, total)],
+                    read_options={"layout": "lines"} if flatten else {},
                 )
         except ImportError:
             pass
@@ -561,22 +595,32 @@ def _load_json(path: Path, *, use_polars: bool = False, sample_rows: int = 0) ->
             # and text later fails its schema inference). pandas read these files before, so it
             # still gets the chance to — in full, which is noted below.
             pass
+    encoding = detect_bom(path) or "utf-8"
+    read_options: dict[str, Any] = {} if encoding == "utf-8" else {"encoding": encoding}
     try:
         if suffix in {".ndjson", ".jsonl"}:
-            df = pd.read_json(path, lines=True)
+            df = pd.read_json(path, lines=True, encoding=encoding)
+            if any(_holds(df[column], dict) for column in df.columns):
+                # Flatten nested objects into columns, as the plain-JSON branch does.
+                with open(path, encoding=encoding) as handle:
+                    df = pd.json_normalize([json.loads(line) for line in handle if line.strip()])
+                read_options["layout"] = "lines"
         else:
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding=encoding) as handle:
                 payload: Any = json.load(handle)
             if isinstance(payload, dict):
                 # A single object of arrays, or a wrapper like {"data": [...]}.
                 for key in ("data", "records", "rows", "results", "items"):
                     if isinstance(payload.get(key), list):
                         payload = payload[key]
+                        read_options["record_key"] = key
                         break
             if _is_object_of_arrays(payload):
                 df = pd.DataFrame(payload)
+                read_options["layout"] = "columns"
             else:
                 df = pd.json_normalize(payload)
+                read_options["layout"] = "records"
     except ValueError as exc:
         raise LoadError(
             f"{path.name} is not valid JSON that maps onto a table.",
@@ -588,7 +632,46 @@ def _load_json(path: Path, *, use_polars: bool = False, sample_rows: int = 0) ->
     except OSError as exc:
         raise LoadError(f"Could not read {path.name}.", hint=str(exc)) from exc
 
-    return LoadResult(df=df, path=path, engine="pandas")
+    return LoadResult(df=df, path=path, engine="pandas", read_options=read_options)
+
+
+def _is_nested(value: Any) -> bool:
+    return isinstance(value, (list, dict)) or type(value).__name__ == "ndarray"
+
+
+def _holds(series: pd.Series, kind: type) -> bool:
+    """Whether any cell of an object column is a ``kind``."""
+    return series.dtype == object and any(isinstance(value, kind) for value in series)
+
+
+def _nested_cells_to_text(result: LoadResult) -> None:
+    """Turn list and object cells (JSON arrays, Parquet list/struct columns) into JSON text.
+
+    They cannot be hashed, so counting distinct values or finding duplicate rows raised
+    ``unhashable type: 'list'`` and the file could not be opened at all.
+    """
+    df = result.df
+    nested = [
+        column
+        for column in df.columns
+        if df[column].dtype == object and any(map(_is_nested, df[column]))
+    ]
+    if not nested:
+        return
+    result.df = df.assign(**{column: df[column].map(_cell_text) for column in nested})
+    result.read_options["text_columns"] = nested
+    result.notes.append(
+        f"{len(nested)} column(s) hold lists or nested objects; they are shown as JSON text: "
+        f"{', '.join(map(str, nested))}."
+    )
+
+
+def _cell_text(value: Any) -> Any:
+    if not _is_nested(value):
+        return value
+    return json.dumps(
+        value, ensure_ascii=False, default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v)
+    )
 
 
 def _is_object_of_arrays(payload: Any) -> bool:
@@ -643,6 +726,49 @@ def _load_parquet(path: Path, *, use_polars: bool, sample_rows: int) -> LoadResu
     return LoadResult(df=df, path=path, engine="pandas")
 
 
+def read_lines_for(
+    path: str | Path, options: dict[str, Any] | None = None, *, target: str = "df"
+) -> list[str]:
+    """Source lines that read ``path`` into ``target``, exactly as :func:`load` did.
+
+    Most files need only the :func:`read_code_for` one-liner. JSON does not: PlotaViz unwraps
+    ``{"data": [...]}`` and flattens nested objects, which ``pd.read_json`` never does.
+    """
+    options = options or {}
+    literal, layout = repr(str(path)), options.get("layout")
+    encoding = options.get("encoding", "utf-8")
+    text_columns = options.get("text_columns")
+    lines = ["import json"] if layout or text_columns else []
+    if layout == "lines":
+        lines += [
+            f"with open({literal}, encoding={encoding!r}) as handle:",
+            f"    {target} = pd.json_normalize("
+            "[json.loads(line) for line in handle if line.strip()])",
+        ]
+    elif layout:
+        payload = f"payload[{options['record_key']!r}]" if "record_key" in options else "payload"
+        build = "pd.DataFrame" if layout == "columns" else "pd.json_normalize"
+        lines += [
+            f"with open({literal}, encoding={encoding!r}) as handle:",
+            "    payload = json.load(handle)",
+            f"{target} = {build}({payload})",
+        ]
+    else:
+        lines.append(f"{target} = {read_code_for(path, options)}")
+    if text_columns:
+        lines += [
+            "# Lists and nested objects are kept as JSON text",
+            "def _cell_text(v):",
+            "    if not isinstance(v, (list, dict)) and type(v).__name__ != 'ndarray':",
+            "        return v",
+            "    plain = lambda o: o.tolist() if hasattr(o, 'tolist') else str(o)",
+            "    return json.dumps(v, ensure_ascii=False, default=plain)",
+            f"for column in {text_columns!r}:",
+            f"    {target}[column] = {target}[column].map(_cell_text)",
+        ]
+    return lines
+
+
 def read_code_for(path: str | Path, options: dict[str, Any] | None = None) -> str:
     """Return the pandas one-liner that reads ``path``, for the generated script.
 
@@ -674,7 +800,8 @@ def read_code_for(path: str | Path, options: dict[str, Any] | None = None) -> st
     if suffix in PARQUET_SUFFIXES:
         return f"pd.read_parquet({literal})"
     if suffix in {".ndjson", ".jsonl"}:
-        return f"pd.read_json({literal}, lines=True)"
+        extra = f", encoding={options['encoding']!r}" if options and "encoding" in options else ""
+        return f"pd.read_json({literal}, lines=True{extra})"
     if suffix == ".json":
         return f"pd.read_json({literal})"
     delimiter = sniff_delimiter(path) if path.exists() else ","

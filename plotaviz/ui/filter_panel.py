@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.preprocess import ColumnFilter, QueryFilter, Step
-from ..core.profiler import BOOLEAN, CATEGORICAL, DATETIME, NUMERIC, DatasetProfile
+from ..core.profiler import BOOLEAN, CATEGORICAL, DATETIME, NUMERIC, TEXT, DatasetProfile
 
 #: Milliseconds of quiet before a filter change triggers a re-render.
 DEBOUNCE_MS = 350
@@ -59,6 +59,10 @@ class FilterPanel(QWidget):
         self._datetime: dict[str, tuple[QDateEdit, QDateEdit]] = {}
         self._date_bounds: dict[str, tuple[QDate, QDate]] = {}
         self._boolean: dict[str, QCheckBox] = {}
+        self._search: dict[str, QLineEdit] = {}
+        #: Applied filters no widget here can show (from a session made elsewhere). They are kept
+        #: and re-emitted, or touching any other filter would silently remove them.
+        self._unshown: list[Step] = []
         self._last_emitted: list[dict[str, Any]] | None = None
 
         self._debounce = QTimer(self)
@@ -114,6 +118,8 @@ class FilterPanel(QWidget):
         self._datetime.clear()
         self._date_bounds.clear()
         self._boolean.clear()
+        self._search.clear()
+        self._unshown = []
         self._last_emitted = None
 
         while self._container_layout.count():
@@ -123,7 +129,12 @@ class FilterPanel(QWidget):
                 widget.deleteLater()
 
         for name, prof in profile.columns.items():
-            if prof.is_derived or prof.is_identifier:
+            if prof.is_derived:
+                continue
+            if prof.role == TEXT:  # names and codes too: looking one up is what they are for
+                self._container_layout.addWidget(self._search_widget(name, prof))
+                continue
+            if prof.is_identifier:
                 continue
             if prof.role == NUMERIC:
                 self._container_layout.addWidget(self._numeric_widget(name, prof))
@@ -135,6 +146,8 @@ class FilterPanel(QWidget):
                 self._container_layout.addWidget(self._boolean_widget(name))
             elif prof.role == CATEGORICAL and prof.n_unique <= MAX_LISTED_CATEGORIES:
                 self._container_layout.addWidget(self._categorical_widget(name, prof))
+            elif prof.role == CATEGORICAL:
+                self._container_layout.addWidget(self._search_widget(name, prof))
 
         self._container_layout.addStretch(1)
 
@@ -220,6 +233,19 @@ class FilterPanel(QWidget):
         self._categorical[name] = listing
         return box
 
+    def _search_widget(self, name: str, prof: object) -> QWidget:
+        """A text search, for columns with too many values to list."""
+        box = QGroupBox(name, self)
+        layout = QVBoxLayout(box)
+        edit = QLineEdit(box)
+        edit.setPlaceholderText(f"Contains…  ({getattr(prof, 'n_unique', 0):,} different values)")
+        edit.setClearButtonEnabled(True)
+        edit.setAccessibleName(f"Show rows where {name} contains")
+        edit.textChanged.connect(self._schedule)
+        layout.addWidget(edit)
+        self._search[name] = edit
+        return box
+
     # ------------------------------------------------------------------ filter building
 
     def set_filters(self, steps: list[Step]) -> None:
@@ -231,7 +257,11 @@ class FilterPanel(QWidget):
         widgets: list[QWidget] = [self.query_edit]
         widgets += [w for pair in self._numeric.values() for w in pair]
         widgets += [w for pair in self._datetime.values() for w in pair]
-        widgets += [*self._categorical.values(), *self._boolean.values()]
+        widgets += [
+            *self._categorical.values(),
+            *self._boolean.values(),
+            *self._search.values(),
+        ]
         for widget in widgets:
             widget.blockSignals(True)
         try:
@@ -244,8 +274,11 @@ class FilterPanel(QWidget):
         self._last_emitted = [step.to_dict() for step in self.filters()]
 
     def _reset_widgets(self) -> None:
-        """Put every widget back to "no filter" without emitting."""
+        """Put every widget back to "no filter"."""
+        self._unshown = []
         self.query_edit.clear()
+        for edit in self._search.values():
+            edit.clear()
         for name, (low, high) in self._numeric.items():
             stats = getattr(self._profile.columns.get(name) if self._profile else None, "stats", {})
             low.setValue(float((stats or {}).get("min", low.minimum())))
@@ -284,6 +317,10 @@ class FilterPanel(QWidget):
             for row in range(listing.count()):
                 item = listing.item(row)
                 item.setSelected(item.data(0x0100) in allowed)
+        elif step.op == "contains" and name in self._search and not self._search[name].text():
+            self._search[name].setText(str(step.value))
+        else:
+            self._unshown.append(step)
 
     def filters(self) -> list[Step]:
         """Build the current filter steps.
@@ -337,25 +374,16 @@ class FilterPanel(QWidget):
             if check.isChecked():
                 steps.append(ColumnFilter(name, "in", [True]))
 
-        return steps
+        for name, edit in self._search.items():
+            if edit.text().strip():
+                steps.append(ColumnFilter(name, "contains", edit.text().strip()))
+
+        return [*steps, *self._unshown]
 
     def clear(self) -> None:
         """Reset every widget and emit an empty filter set."""
-        self.query_edit.clear()
         self.query_error.hide()
-        for name, (low, high) in self._numeric.items():
-            prof = self._profile.columns.get(name) if self._profile else None
-            stats = getattr(prof, "stats", {}) or {}
-            low.setValue(float(stats.get("min", low.minimum())))
-            high.setValue(float(stats.get("max", high.maximum())))
-        for name, (start, end) in self._datetime.items():
-            first, last = self._date_bounds[name]
-            start.setDate(first)
-            end.setDate(last)
-        for listing in self._categorical.values():
-            listing.selectAll()
-        for check in self._boolean.values():
-            check.setChecked(False)
+        self._reset_widgets()
         self._emit_filters()
 
     def show_query_error(self, message: str) -> None:
