@@ -26,7 +26,7 @@ from .preprocess import Pipeline
 from .spec import ChartSpec
 
 #: Bump when the on-disk shape changes incompatibly.
-SESSION_VERSION = 1
+SESSION_VERSION = 2
 
 #: Session file extension.
 SESSION_SUFFIX = ".pviz"

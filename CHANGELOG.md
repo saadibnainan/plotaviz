@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Currency and percent columns are numbers.** `$1,250.50`, `1.250,50 €` and `12%` are read as
+  numbers (12% as 12) instead of text. Columns that mix currencies, or where `€1,250` could mean
+  1250 or 1.25, stay text.
+- **Text search filter** for text columns and for columns with more than 200 values, which had no
+  filter before.
+- **Join on columns with different names** (`customer_id` ↔ `id`), in the Join dialog.
+- UTF-16 in File → Open with options.
+
+### Changed
+
+- Column names keep letters outside a–z: `Größe` becomes `größe`, not `gr_e`, and `名前` is no
+  longer `column`. Sessions saved earlier keep the names they were saved with. Sessions saved by
+  this version do not open in 0.3.0, which asks to be updated.
+
+### Fixed
+
+- UTF-16 files (Excel's "Unicode Text") loaded as garbage without a warning.
+- Windows-1252 files lost their curly quotes and euro signs.
+- Large files that are not UTF-8 could not be opened.
+- JSON with a byte-order mark, JSON or Parquet with lists in cells, and nested NDJSON could not
+  be opened.
+- On data over 100,000 rows, filters used the minimum, maximum and categories of a sample, so
+  changing one end of a range could silently drop rows beyond the sample's other end.
+- An infinite value broke every chart of its column. It is now treated as missing, and reported.
+- `Decimal` columns (common in Parquet) were treated as text.
+- Two columns with the same cleaned name shared one type.
+- Excel headers that are numbers (2023, 2024) were not converted to text names.
+- Generated scripts failed or differed for wrapped or nested JSON, for colliding column names, and
+  for a joined file with a detected encoding or decimal comma.
+- Reopening a session with filters and then changing one of them dropped the others.
+- A saved filter the panel has no control for was dropped as soon as another filter changed.
+
 ## [0.3.0] - 2026-11-07
 
 ### Added

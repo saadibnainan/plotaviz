@@ -16,14 +16,16 @@ what changed, and those reports are what the cleaning report in the UI is built 
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 import pandas as pd
 
-from .errors import PreprocessError
-from .profiler import BOOLEAN, CATEGORICAL, DATETIME, NUMERIC, TEXT
+from .errors import PlotaVizError, PreprocessError
+from .profiler import BOOLEAN, CATEGORICAL, CURRENCY_SYMBOLS, DATETIME, NUMERIC, TEXT
 
 #: Missing-value strategies accepted by :class:`FillMissing`.
 FILL_STRATEGIES: tuple[str, ...] = ("drop", "mean", "median", "mode", "ffill", "bfill", "zero")
@@ -140,41 +142,64 @@ class NormalizeColumnNames(Step):
 
     Runs first in the default pipeline so every later step, filter, and generated script can
     refer to columns by a predictable name.
+
+    Args:
+        enabled: ``False`` leaves names alone.
+        keep_unicode: Keep letters outside a–z (``Größe`` → ``größe``) instead of replacing them,
+            which turned ``Größe`` into ``gr_e`` and ``名前`` into ``column``. Off by default only
+            so that sessions saved before this existed keep the names their filters and charts
+            refer to; :func:`default_pipeline` turns it on.
     """
 
     kind = "normalize_columns"
     label = "Normalize column names"
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, keep_unicode: bool = False) -> None:
         self.enabled = enabled
+        self.keep_unicode = keep_unicode
 
     @staticmethod
-    def normalize(name: str) -> str:
+    def normalize(name: Any, *, keep_unicode: bool = False) -> str:
         """Convert one column name to snake_case, preserving digits and collapsing separators."""
         text = str(name).strip()
+        if keep_unicode:
+            # NFKC joins letters macOS stores as letter + accent. Marks (category M) are the vowel
+            # signs of Bengali, Hindi, Thai…: part of the word, though not "alphanumeric".
+            text = unicodedata.normalize("NFKC", text)
         text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
-        text = re.sub(r"[^0-9a-zA-Z]+", "_", text)
+        if keep_unicode:
+            text = "".join(
+                c if c.isalnum() or unicodedata.category(c)[0] == "M" else "_" for c in text
+            )
+        else:
+            text = re.sub(r"[^0-9a-zA-Z]+", "_", text)
         text = re.sub(r"_+", "_", text).strip("_").lower()
         return text or "column"
+
+    def names(self, columns: Iterable[Any]) -> list[str]:
+        """The new name of every column, in order, with collisions numbered (``a``, ``a_2``)."""
+        if not self.enabled:
+            return [str(column) for column in columns]
+        names: list[str] = []
+        used: set[str] = set()
+        for column in columns:
+            base = name = self.normalize(column, keep_unicode=self.keep_unicode)
+            number = 2
+            while name in used:
+                name, number = f"{base}_{number}", number + 1
+            used.add(name)
+            names.append(name)
+        return names
 
     def apply(self, df: pd.DataFrame) -> tuple[pd.DataFrame, StepReport]:
         if not self.enabled:
             return df, StepReport(self.kind, "Column names left as they are.", len(df), len(df))
 
-        mapping: dict[str, str] = {}
-        used: set[str] = set()
-        for col in df.columns:
-            new = self.normalize(col)
-            if new in used:  # de-duplicate collisions deterministically
-                suffix = 2
-                while f"{new}_{suffix}" in used:
-                    suffix += 1
-                new = f"{new}_{suffix}"
-            used.add(new)
-            mapping[str(col)] = new
-
-        renamed = {k: v for k, v in mapping.items() if k != v}
-        out = df.rename(columns=mapping)
+        names = self.names(df.columns)
+        renamed = {str(old): new for old, new in zip(df.columns, names, strict=True) if old != new}
+        # By position: a lookup by name misses headers that are not text (an Excel column 2024).
+        out = df.copy(deep=False)
+        out.columns = pd.Index(names)
         summary = (
             f"Renamed {len(renamed)} column(s) to snake_case."
             if renamed
@@ -187,12 +212,36 @@ class NormalizeColumnNames(Step):
             return []
         return [
             "# Normalize column names to snake_case",
-            "import re",
-            "def _snake(name):",
-            "    text = re.sub(r'([a-z0-9])([A-Z])', r'\\1_\\2', str(name).strip())",
-            "    text = re.sub(r'[^0-9a-zA-Z]+', '_', text)",
-            "    return re.sub(r'_+', '_', text).strip('_').lower() or 'column'",
-            "df = df.rename(columns={c: _snake(c) for c in df.columns})",
+            *self.helper_code(),
+            "df.columns = _clean_names(df.columns)",
+        ]
+
+    def helper_code(self) -> list[str]:
+        """Source of ``_clean_names``, the generated script's copy of :meth:`names`."""
+        if self.keep_unicode:
+            imports = "import re, unicodedata"
+            text = "unicodedata.normalize('NFKC', str(name).strip())"
+            replace = [
+                "        text = ''.join(c if c.isalnum() or unicodedata.category(c)[0] == 'M' "
+                "else '_'",
+                "                       for c in text)",
+            ]
+        else:
+            imports, text = "import re", "str(name).strip()"
+            replace = ["        text = re.sub(r'[^0-9a-zA-Z]+', '_', text)"]
+        return [
+            imports,
+            "def _clean_names(columns):",
+            "    names = []",
+            "    for name in columns:",
+            f"        text = re.sub(r'([a-z0-9])([A-Z])', r'\\1_\\2', {text})",
+            *replace,
+            "        base = text = re.sub(r'_+', '_', text).strip('_').lower() or 'column'",
+            "        number = 2",
+            "        while text in names:  # two columns with the same clean name",
+            "            text, number = f'{base}_{number}', number + 1",
+            "        names.append(text)",
+            "    return names",
         ]
 
 
@@ -202,18 +251,27 @@ class CoerceTypes(Step):
     Args:
         types: ``{column: role}`` where role is one of the profiler's roles. Columns not listed
             are left alone.
+        formats: ``{column: decimal mark}`` for text columns of amounts with a unit (``$1,250.50``,
+            ``1.250,50 €``, ``12%``), from :func:`~plotaviz.core.profiler.unit_number_mark`. The
+            unit and grouping are removed before the column is read as numbers; ``12%`` becomes 12.
     """
 
     kind = "coerce_types"
     label = "Apply column types"
 
-    def __init__(self, types: dict[str, str] | None = None) -> None:
+    def __init__(
+        self, types: dict[str, str] | None = None, formats: dict[str, str] | None = None
+    ) -> None:
         self.types = dict(types or {})
+        self.formats = dict(formats or {})
 
     def apply(self, df: pd.DataFrame) -> tuple[pd.DataFrame, StepReport]:
         out = df.copy()
         applied: dict[str, str] = {}
         failed: dict[str, str] = {}
+        infinite: dict[str, int] = {}
+        with_unit: list[str] = []
+        unreadable = 0
 
         for col, role in self.types.items():
             if col not in out.columns:
@@ -222,7 +280,20 @@ class CoerceTypes(Step):
                 if role == DATETIME:
                     out[col] = pd.to_datetime(out[col], errors="coerce", format="mixed")
                 elif role == NUMERIC:
-                    out[col] = pd.to_numeric(out[col], errors="coerce")
+                    values = out[col]
+                    has_unit = col in self.formats and not pd.api.types.is_numeric_dtype(values)
+                    if has_unit:
+                        values = _strip_units(values, self.formats[col])
+                    numbers = pd.to_numeric(values, errors="coerce")
+                    if has_unit:
+                        with_unit.append(col)
+                        unreadable += int((numbers.isna() & out[col].notna()).sum())
+                    # No axis or histogram can span infinity: treat it as a missing value.
+                    unbounded = numbers.isin([np.inf, -np.inf])
+                    if unbounded.any():
+                        infinite[col] = int(unbounded.sum())
+                        numbers = numbers.mask(unbounded)
+                    out[col] = numbers
                 elif role == BOOLEAN:
                     out[col] = _to_boolean(out[col])
                 elif role in (CATEGORICAL, TEXT):
@@ -239,6 +310,15 @@ class CoerceTypes(Step):
             parts.append(f"Applied types to {len(applied)} column(s).")
         if failed:
             parts.append(f"{len(failed)} column(s) could not be converted and were left as-is.")
+        if with_unit:
+            parts.append(f"Read currency or percent text as numbers: {', '.join(with_unit)}.")
+        if unreadable:
+            parts.append(f"{unreadable:,} value(s) in them are not numbers and are now missing.")
+        if infinite:
+            parts.append(
+                f"{sum(infinite.values()):,} infinite value(s) in {', '.join(infinite)} "
+                "are treated as missing."
+            )
         summary = " ".join(parts) or "No type changes were needed."
         return out, StepReport(
             self.kind, summary, len(df), len(out), {"applied": applied, "failed": failed}
@@ -256,7 +336,14 @@ class CoerceTypes(Step):
                     f"df[{col!r}] = pd.to_datetime(df[{col!r}], errors='coerce', format='mixed')"
                 )
             elif role == NUMERIC:
-                lines.append(f"df[{col!r}] = pd.to_numeric(df[{col!r}], errors='coerce')")
+                source = f"df[{col!r}]"
+                if col in self.formats:
+                    lines.append(f"# {col}: remove the unit and digit grouping")
+                    lines += [
+                        f"if not pd.api.types.is_numeric_dtype({source}):",
+                        f"    {source} = {_strip_units_code(source, self.formats[col])}",
+                    ]
+                lines.append(f"{source} = pd.to_numeric({source}, errors='coerce')")
             elif role == BOOLEAN:
                 needs_bool_helper = True
                 lines.append(f"df[{col!r}] = _to_boolean(df[{col!r}])")
@@ -264,6 +351,13 @@ class CoerceTypes(Step):
                 lines.append(f"df[{col!r}] = df[{col!r}].astype('object')")
         if not lines:
             return []
+        numeric = [col for col, role in self.types.items() if role == NUMERIC]
+        if numeric:
+            lines += [
+                "# Infinite values cannot be drawn; treat them as missing",
+                f"for column in {numeric!r}:",
+                "    df[column] = df[column].mask(df[column].isin([float('inf'), float('-inf')]))",
+            ]
         helper = (
             [
                 "def _to_boolean(s):",
@@ -639,15 +733,17 @@ class ColumnFilter(Step):
 
     Args:
         column: Column to filter on.
-        op: ``"between"`` (numeric range or date range) or ``"in"`` (multi-select).
-        value: ``[low, high]`` for ``between``, or a list of allowed values for ``in``.
+        op: ``"between"`` (numeric range or date range), ``"in"`` (multi-select), or
+            ``"contains"`` (case-insensitive text search).
+        value: ``[low, high]`` for ``between``, a list of allowed values for ``in``, or the text to
+            look for.
     """
 
     kind = "column_filter"
     label = "Column filter"
 
     def __init__(self, column: str, op: str, value: Any) -> None:
-        if op not in {"between", "in"}:
+        if op not in {"between", "in", "contains"}:
             raise PreprocessError(f"Unknown filter operation {op!r}.")
         self.column = str(column)
         self.op = op
@@ -668,6 +764,10 @@ class ColumnFilter(Step):
             if pd.api.types.is_datetime64_any_dtype(series):
                 low, high = _date_bounds(low, high, getattr(series.dt, "tz", None))
             mask = series.between(low, high)
+        elif self.op == "contains":
+            described = f"{self.column} contains {self.value!r}"
+            text = series.astype("string").str.lower()
+            mask = text.str.contains(str(self.value).lower(), regex=False)
         else:
             allowed = list(self.value)
             mask = series.isin(allowed)
@@ -702,6 +802,13 @@ class ColumnFilter(Step):
                 "# Column filter",
                 f"df = df[df[{self.column!r}].between({low!r}, {high!r})]",
             ]
+        if self.op == "contains":
+            return [
+                "# Column filter (text search, ignoring case)",
+                f"_text = df[{self.column!r}].astype('string').str.lower()",
+                f"df = df[_text.str.contains({str(self.value).lower()!r}, regex=False)"
+                ".fillna(False)]",
+            ]
         return ["# Column filter", f"df = df[df[{self.column!r}].isin({list(self.value)!r})]"]
 
 
@@ -715,11 +822,15 @@ class JoinDataset(Step):
 
     Args:
         path: The second dataset.
-        on: Key columns (normalized names) present in both.
+        on: Key columns (normalized names) in the main data.
         how: ``"left"`` or ``"inner"``.
         read_options: Import options for the second file (as for the main one).
         sha256: Hash of the second file when the join was set up, to flag later changes.
         suffix: Appended to second-file columns whose names clash with the main data.
+        normalize: Whether the second file's column names are normalized.
+        keep_unicode: As for :class:`NormalizeColumnNames`; must match the main data's setting.
+        right_on: The key columns' names in the second file, in the order of ``on``, when they
+            differ (``customer_id`` ↔ ``id``). The result keeps the main data's names.
     """
 
     kind = "join_dataset"
@@ -734,6 +845,8 @@ class JoinDataset(Step):
         sha256: str = "",
         suffix: str = "_right",
         normalize: bool = True,
+        keep_unicode: bool = False,
+        right_on: list[str] | None = None,
     ) -> None:
         if how not in {"left", "inner"}:
             raise PreprocessError(f"Unknown join type {how!r}.", hint="Use 'left' or 'inner'.")
@@ -746,11 +859,18 @@ class JoinDataset(Step):
         self.sha256 = sha256
         self.suffix = suffix
         self.normalize = bool(normalize)
+        self.keep_unicode = bool(keep_unicode)
+        self.right_on = [str(c) for c in right_on] if right_on else None
+        if self.right_on is not None and len(self.right_on) != len(self.on):
+            raise PreprocessError("A join needs the same number of key columns on both sides.")
         self._frame: pd.DataFrame | None = None
+        self._read_options = self.read_options  # as asked for; as detected once the file is read
+        self._renames: dict[str, str] = {}
         self._changed = False
 
     def other(self) -> pd.DataFrame:
-        """The second dataset with normalized column names (read once, then reused)."""
+        """The second dataset with normalized column names and its key columns named like the main
+        data's (read once, then reused)."""
         if self._frame is None:
             from pathlib import Path
 
@@ -769,10 +889,14 @@ class JoinDataset(Step):
             if not self.sha256:
                 self.sha256 = result.file_hash
             self._changed = result.file_hash != self.sha256
-            self._frame = (
-                NormalizeColumnNames().apply(result.df)[0] if self.normalize else result.df
-            )
+            frame = self._rename_step().apply(result.df)[0]
+            self._renames = join_key_renames(frame, self.on, self.right_on, self.suffix)
+            self._read_options = result.read_options
+            self._frame = frame.rename(columns=self._renames)
         return self._frame
+
+    def _rename_step(self) -> NormalizeColumnNames:
+        return NormalizeColumnNames(self.normalize, self.keep_unicode)
 
     def apply(self, df: pd.DataFrame) -> tuple[pd.DataFrame, StepReport]:
         other = self.other()
@@ -810,28 +934,66 @@ class JoinDataset(Step):
         )
 
     def to_code(self) -> list[str]:
-        from .loader import read_code_for
+        import contextlib
 
+        from .loader import read_lines_for
+
+        # How the file was really read (encoding, decimal comma…) and which columns moved is only
+        # known once it has been read. If it is gone, the script falls back to what was asked for.
+        with contextlib.suppress(PlotaVizError):
+            self.other()
+        renames = self._renames or {
+            right: left
+            for left, right in zip(self.on, self.right_on or self.on, strict=True)
+            if left != right
+        }
         rename = (
-            [
-                "import re",
-                "_other.columns = [",
-                "    (re.sub(r'_+', '_', re.sub(r'[^0-9a-zA-Z]+', '_',",
-                "     re.sub(r'([a-z0-9])([A-Z])', r'\\1_\\2', str(c).strip()))).strip('_')"
-                ".lower() or 'column')",
-                "    for c in _other.columns",
-                "]",
-            ]
+            [*self._rename_step().helper_code(), "_other.columns = _clean_names(_other.columns)"]
             if self.normalize
             else []
         )
+        if renames:
+            rename.append(f"_other = _other.rename(columns={renames!r})")
         return [
             "# Join another dataset",
-            f"_other = {read_code_for(self.path, self.read_options or None)}",
+            *read_lines_for(self.path, self._read_options or None, target="_other"),
             *rename,
             f"df = df.merge(_other, on={self.on!r}, how={self.how!r}, "
             f"suffixes=('', {self.suffix!r}))",
         ]
+
+
+def join_key_renames(
+    other: pd.DataFrame, on: list[str], right_on: list[str] | None, suffix: str = "_right"
+) -> dict[str, str]:
+    """Renames that give the second dataset's key columns the main data's names.
+
+    A different column that already has such a name moves aside first (``id`` → ``id_right``), so
+    matching ``customer_id`` with ``id`` never leaves two columns called ``customer_id``.
+
+    Raises:
+        PreprocessError: If a key is not in the second dataset, or is used twice.
+    """
+    if right_on is None or right_on == on:
+        return {}
+    missing = [name for name in right_on if name not in other.columns]
+    if missing:
+        raise PreprocessError(
+            f"The join key(s) {', '.join(map(repr, missing))} are not in the second dataset.",
+            hint="Pick key columns that exist in the second file (after name normalization).",
+        )
+    if len(set(right_on)) != len(right_on):
+        raise PreprocessError("A column of the second dataset can be used for one key only.")
+    renames = {right: left for left, right in zip(on, right_on, strict=True) if left != right}
+    taken = {str(name) for name in other.columns} | set(on)
+    for left in renames.values():
+        if left in other.columns and left not in right_on:
+            aside, number = f"{left}{suffix}", 2
+            while aside in taken:
+                aside, number = f"{left}{suffix}_{number}", number + 1
+            taken.add(aside)
+            renames = {**renames, left: aside}
+    return renames
 
 
 def join_preview(df: pd.DataFrame, other: pd.DataFrame, on: list[str]) -> dict[str, int]:
@@ -974,6 +1136,7 @@ class Pipeline:
 def default_pipeline(
     types: dict[str, str] | None = None,
     *,
+    formats: dict[str, str] | None = None,
     missing_strategy: str = "keep",
     flag_outliers: bool = True,
     deduplicate: bool = True,
@@ -985,13 +1148,14 @@ def default_pipeline(
 
     Args:
         types: Column role decisions, including user overrides.
+        formats: Number formats for :class:`CoerceTypes`.
         missing_strategy: One of :data:`MISSING_CHOICES`. ``"keep"`` adds no missing-value step.
         flag_outliers: Whether to add outlier flag columns.
         deduplicate: Whether to drop duplicate rows.
     """
-    pipeline = Pipeline([NormalizeColumnNames()])
+    pipeline = Pipeline([NormalizeColumnNames(keep_unicode=True)])
     if types:
-        pipeline.add(CoerceTypes(types))
+        pipeline.add(CoerceTypes(types, formats))
     if deduplicate:
         pipeline.add(Deduplicate())
     if missing_strategy != "keep":
@@ -1042,6 +1206,21 @@ def _date_bounds(low: Any, high: Any, tz: Any = None) -> tuple[pd.Timestamp, pd.
         start = start.tz_localize(tz) if start.tzinfo is None else start.tz_convert(tz)
         end = end.tz_localize(tz) if end.tzinfo is None else end.tz_convert(tz)
     return start, end
+
+
+def _strip_units(series: pd.Series, mark: str) -> pd.Series:
+    """Remove currency and percent signs, spaces, and digit grouping; use a decimal point."""
+    text = series.astype("string").str.replace(_unit_pattern(mark), "", regex=True)
+    return text.str.replace(",", ".", regex=False) if mark == "," else text
+
+
+def _strip_units_code(source: str, mark: str) -> str:
+    code = f"{source}.astype('string').str.replace({_unit_pattern(mark)!r}, '', regex=True)"
+    return f"{code}.str.replace(',', '.', regex=False)" if mark == "," else code
+
+
+def _unit_pattern(mark: str) -> str:
+    return rf"[\s%{CURRENCY_SYMBOLS}{'.' if mark == ',' else ','}]"
 
 
 def _to_boolean(series: pd.Series) -> pd.Series:

@@ -37,7 +37,7 @@ from .preprocess import (
     Step,
     default_pipeline,
 )
-from .profiler import DatasetProfile, profile
+from .profiler import NUMERIC, DatasetProfile, is_decimal_column, profile, unit_number_mark
 from .session import Session
 from .spec import MATRIX_CHARTS, ChartSpec
 
@@ -84,6 +84,8 @@ class Analysis:
     recommendations: list[ChartSpec] = field(default_factory=list)
     spec: ChartSpec | None = None
     inferred_types: dict[str, str] = field(default_factory=dict)
+    #: Decimal marks of currency/percent text columns, for :class:`CoerceTypes`.
+    number_formats: dict[str, str] = field(default_factory=dict)
     auto_spec: bool = True
     load_options: dict[str, Any] = field(default_factory=dict)
     _undo: list[_Snapshot] = field(default_factory=list, repr=False)
@@ -121,10 +123,14 @@ class Analysis:
         )
 
         # Profile the raw frame first so the pipeline knows which columns need coercing.
-        analysis.inferred_types = _infer_types(load_result)
+        rename = NormalizeColumnNames(keep_unicode=True)
+        analysis.inferred_types, analysis.number_formats = _infer_types(
+            load_result.df, rename, total_rows=load_result.total_rows
+        )
 
         analysis.pipeline = default_pipeline(
             dict(analysis.inferred_types),
+            formats=analysis.number_formats,
             missing_strategy=missing_strategy,
             flag_outliers=flag_outliers,
         )
@@ -245,8 +251,10 @@ class Analysis:
             coerce = next((s for s in self.pipeline if isinstance(s, CoerceTypes)), None)
             if coerce is not None:
                 coerce.types = types
+                coerce.formats = dict(self.number_formats)
             elif types:
-                self.pipeline.steps.insert(_after_rename(self.pipeline), CoerceTypes(types))
+                step = CoerceTypes(types, self.number_formats)
+                self.pipeline.steps.insert(_after_rename(self.pipeline), step)
 
         return self._transaction(change)
 
@@ -285,9 +293,10 @@ class Analysis:
                 index = max(index, position + 1)
         return index
 
-    def _renames_columns(self) -> bool:
-        rename = next((s for s in self.pipeline if isinstance(s, NormalizeColumnNames)), None)
-        return bool(rename and rename.enabled)
+    def rename_step(self) -> NormalizeColumnNames:
+        """The pipeline's column-renaming step, or a disabled one when it has none."""
+        step = next((s for s in self.pipeline if isinstance(s, NormalizeColumnNames)), None)
+        return step or NormalizeColumnNames(enabled=False)
 
     def join_dataset(
         self,
@@ -296,8 +305,11 @@ class Analysis:
         *,
         how: str = "left",
         options: dict[str, Any] | None = None,
+        right_on: list[str] | None = None,
     ) -> PipelineResult:
         """Bring in columns from another file, matched on ``on``. Undoable.
+
+        ``right_on`` names the key columns in the second file when they are called differently.
 
         The join runs after column renaming (and after earlier joins), before type coercion,
         so the joined columns are typed like the rest; their roles are inferred from the second
@@ -314,35 +326,43 @@ class Analysis:
             list(on),
             how=how,
             read_options=options,
-            normalize=self._renames_columns(),
+            normalize=self.rename_step().enabled,
+            keep_unicode=self.rename_step().keep_unicode,
+            right_on=right_on,
         )
         other = step.other()  # read (and hash) it now, so a bad file fails before any change
 
         before = set(self.join_base().columns)
-        new_types = {
-            (f"{name}{step.suffix}" if name in before else name): prof.role
-            for name, prof in profile(other).columns.items()
-            if name not in on
-        }
+
+        def joined(found: dict[str, str]) -> dict[str, str]:
+            return {
+                (f"{name}{step.suffix}" if name in before else name): value
+                for name, value in found.items()
+                if name not in on
+            }
+
+        new_types, new_formats = map(
+            joined, _infer_types(other, NormalizeColumnNames(enabled=False))
+        )
         main_columns = self._main_columns()
 
         def change() -> None:
             self.pipeline.steps.insert(self._join_insert_index(), step)
             for name, role in new_types.items():
                 self.inferred_types.setdefault(name, role)
+            self.number_formats = {**new_formats, **self.number_formats}
             coerce = next((s for s in self.pipeline if isinstance(s, CoerceTypes)), None)
             if coerce is not None:
                 for name, role in new_types.items():
                     coerce.types.setdefault(name, role)
+                coerce.formats = {**new_formats, **coerce.formats}
             _restrict_fill(self.pipeline, main_columns)
 
         return self._transaction(change)
 
     def _main_columns(self) -> list[str]:
         """The main dataset's own column names (after renaming), without joined columns."""
-        rename = next((s for s in self.pipeline if isinstance(s, NormalizeColumnNames)), None)
-        head = self.raw.head(0)
-        return list(rename.apply(head)[0].columns if rename else head.columns)
+        return self.rename_step().names(self.raw.columns)
 
     def set_cleaning(
         self,
@@ -688,8 +708,10 @@ class Analysis:
             load_result=load_result,
             pipeline=session.pipeline,
             type_overrides=dict(session.type_overrides),
-            inferred_types=_infer_types(load_result),
             load_options=dict(session.load_options),
+        )
+        analysis.inferred_types, analysis.number_formats = _infer_types(
+            load_result.df, analysis.rename_step(), total_rows=load_result.total_rows
         )
         try:
             analysis.rerun()
@@ -729,10 +751,26 @@ class Analysis:
         return chosen
 
 
-def _infer_types(load_result: loader.LoadResult) -> dict[str, str]:
-    """Inferred roles for the raw frame, keyed by the names the pipeline will produce."""
-    raw_profile = profile(load_result.df, total_rows=load_result.total_rows)
-    return _normalized_types({name: prof.role for name, prof in raw_profile.columns.items()})
+def _infer_types(
+    df: pd.DataFrame, rename: NormalizeColumnNames, *, total_rows: int | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Inferred roles and number formats, keyed by the names ``rename`` will produce.
+
+    Renaming runs before type coercion, so both maps have to use the new names or they silently
+    match nothing.
+    """
+    raw = df.copy(deep=False)
+    raw.columns = pd.Index(rename.names(df.columns))
+    types = {name: prof.role for name, prof in profile(raw, total_rows=total_rows).columns.items()}
+    formats: dict[str, str] = {}
+    for name in types:
+        column = raw[name]
+        mark = unit_number_mark(column)
+        if mark is not None:
+            formats[name] = mark
+        if mark is not None or is_decimal_column(column):
+            types[name] = NUMERIC
+    return types, formats
 
 
 def _restrict_fill(pipeline: Pipeline, main_columns: list[str]) -> None:
@@ -755,12 +793,3 @@ def _after_rename(pipeline: Pipeline) -> int:
         if isinstance(step, NormalizeColumnNames):
             return index + 1
     return 0
-
-
-def _normalized_types(inferred: dict[str, str]) -> dict[str, str]:
-    """Re-key inferred roles onto the snake_case names the pipeline will produce.
-
-    ``NormalizeColumnNames`` runs before ``CoerceTypes``, so the type map has to speak in the
-    post-rename vocabulary or it silently matches nothing.
-    """
-    return {NormalizeColumnNames.normalize(name): role for name, role in inferred.items()}

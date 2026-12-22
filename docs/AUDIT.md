@@ -43,7 +43,7 @@ flavours.
 |---|---|---|---|---|
 | 7 | **A rejected filter poisoned the pipeline.** `replace_filters()` mutated before `rerun()` raised, with no rollback; the empty result was also already assigned. Every later replay and the saved session inherited it. | `core/analysis.py` | Repro | ✅ full rollback; "No rows match the current filters." instead of a profiler error |
 | 8 | **Filter changes ran the whole pipeline + profile + ranking on the UI thread**, and every render rewrites/reloads ~4 MB of HTML embedding plotly.js. | `ui/main_window.py`, `ui/interactive_view.py` | Code | ✅ replays run on the worker; filters reuse a cached cleaned frame (1M rows: ≈2.0 s → 0.45 s); charts and tiles are built off the UI thread; the interactive page updates with `Plotly.react` instead of reloading|
-| 9 | **Categorical filter listed only the top 10 values**; deselecting one silently dropped every unlisted category. Columns with >200 values get no filter (the promised search box does not exist). | `ui/filter_panel.py`, `core/profiler.py` | Code | ◐ all values up to 200 are listed; >200 still open |
+| 9 | **Categorical filter listed only the top 10 values**; deselecting one silently dropped every unlisted category. Columns with >200 values get no filter (the promised search box does not exist). | `ui/filter_panel.py`, `core/profiler.py` | Code | ✅ all values up to 200 are listed; larger columns have a text search |
 | 10 | **"Other" bucketing crashed on `category` dtype** (what Parquet/polars return): `Cannot setitem on a Categorical with a new category`. | `core/plotter.py` | Repro | ✅ |
 | 11 | **Generated code drifted from the app**: dates parsed without `format="mixed"` (3/3 vs 1/3 parsed on mixed input); boolean coercion `astype('boolean')` crashed on yes/no; `dropna()` also dropped colour-NaN rows; top-30 + "Other" capping absent; `FillMissing` ignored `columns`; non-UTF-8 and `;`-delimited decimal-comma files were re-read with defaults. | `core/preprocess.py`, `core/codegen.py`, `core/loader.py` | Repro | ✅ (the matplotlib treemap layout still differs from the app's) |
 | 12 | **Type "Reset to detected" did not undo the coercion**, and after a session restore a previous override counted as "detected" and was dropped on the next Apply. | `ui/main_window.py`, `ui/type_override.py` | Repro | ✅ `Analysis.inferred_types` + `set_type_overrides()` |
@@ -156,9 +156,21 @@ Each batch had its own high-effort review pass; every confirmed finding was fixe
 regression test (`tests/test_batch1.py`, `test_batch2.py`, `test_batch3.py`).
 
 Still open, deliberately: interactive (Plotly) dashboard tiles — static tiles keep the dashboard
-fast, and **Open** shows any tile interactively; joining on columns whose names differ between
-files (rename one column first); and sampling for large Excel/plain-JSON files, which cannot be
-sampled while reading.
+fast, and **Open** shows any tile interactively; and sampling for large Excel/plain-JSON files,
+which cannot be sampled while reading.
+
+## Data-correctness audit (December 2026)
+
+About 30 awkward files (encodings, nested JSON, colliding and non-Latin headers, currency, infinity,
+decimals) were loaded, charted, and exported, and each exported script was run and compared with the
+app's own data. The defects found are listed in the [changelog](../CHANGELOG.md); each has a test in
+`tests/test_data_correctness.py`, which now makes that comparison for both script flavours.
+
+Known and left open:
+
+- Numbers with leading zeros (`01067` as a postcode) are read as numbers and lose the zeros.
+- Static charts draw boxes for scripts matplotlib's default font lacks (Bengali, Chinese…);
+  interactive charts use the system fonts.
 
 ## Test coverage
 

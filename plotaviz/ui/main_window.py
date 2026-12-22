@@ -612,7 +612,9 @@ class MainWindow(QMainWindow):
             self.type_panel.set_profile(
                 analysis.profile, analysis.type_overrides, inferred=analysis.inferred_types
             )
-            self.filter_panel.set_profile(analysis.profile)
+            # Bounded by the unfiltered data: a restored session's own profile covers only the rows
+            # its filters kept, which would make those filters look like "everything selected".
+            self.filter_panel.set_profile(analysis.unfiltered_profile() or analysis.profile)
             self.customize_panel.set_facet_columns(
                 [*analysis.profile.categorical, *analysis.profile.boolean]
             )
@@ -1397,14 +1399,17 @@ class MainWindow(QMainWindow):
             self.analysis.join_base(),
             start_dir=self.analysis.load_result.path.parent,
             parent=self,
-            normalize=self.analysis._renames_columns(),
+            normalize=self.analysis.rename_step().enabled,
+            keep_unicode=self.analysis.rename_step().keep_unicode,
         )
         if dialog.exec() != JoinDialog.DialogCode.Accepted:
             return
         values, analysis = dialog.result_values(), self.analysis
         self._replay(
             "Joining…",
-            lambda: analysis.join_dataset(values["path"], values["on"], how=values["how"]),
+            lambda: analysis.join_dataset(
+                values["path"], values["on"], how=values["how"], right_on=values.get("right_on")
+            ),
             sync_panels=True,
         )
 
